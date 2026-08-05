@@ -2,7 +2,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -51,22 +53,35 @@ Key makeKey(const string &s, int v) {
 }
 
 class BPlusTree {
-    fstream file;
+    int fd = -1;
     Header h{};
-    streamoff offset(uint32_t id) const { return sizeof(Header) + streamoff(id - 1) * sizeof(Node); }
-    Node read(uint32_t id) {
-        Node n{};
-        file.clear(); file.seekg(offset(id)); file.read(reinterpret_cast<char*>(&n), sizeof(n));
-        return n;
+    char *mapping = nullptr;
+    size_t capacity = 0;
+    static constexpr size_t INITIAL_PAGES = 1024;
+
+    size_t bytesFor(size_t pages) const { return sizeof(Header) + pages * sizeof(Node); }
+    Node *node(uint32_t id) const {
+        return reinterpret_cast<Node *>(mapping + sizeof(Header) + size_t(id - 1) * sizeof(Node));
     }
-    void write(uint32_t id, const Node &n) {
-        file.clear(); file.seekp(offset(id)); file.write(reinterpret_cast<const char*>(&n), sizeof(n));
+    void mapStorage(size_t pages) {
+        if (mapping) munmap(mapping, bytesFor(capacity));
+        capacity = max(pages, INITIAL_PAGES);
+        if (ftruncate(fd, bytesFor(capacity)) != 0) exit(1);
+        mapping = static_cast<char *>(mmap(nullptr, bytesFor(capacity), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        if (mapping == MAP_FAILED) exit(1);
     }
-    void writeHeader() {
-        file.clear(); file.seekp(0); file.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    void ensureCapacity(uint32_t id) {
+        if (id < capacity) return;
+        size_t next = capacity;
+        while (id >= next) next *= 2;
+        mapStorage(next);
     }
+    Node read(uint32_t id) const { return *node(id); }
+    void write(uint32_t id, const Node &n) { *node(id) = n; }
+    void writeHeader() { *reinterpret_cast<Header *>(mapping) = h; }
     uint32_t allocate(const Node &n) {
         uint32_t id = h.pages++;
+        ensureCapacity(id);
         write(id, n);
         writeHeader();
         return id;
@@ -117,19 +132,30 @@ class BPlusTree {
     }
 public:
     BPlusTree() {
-        file.open("database.dat", ios::in | ios::out | ios::binary);
-        if (!file) {
-            file.clear();
-            file.open("database.dat", ios::out | ios::binary); file.close();
-            file.open("database.dat", ios::in | ios::out | ios::binary);
-        }
-        file.seekg(0); file.read(reinterpret_cast<char*>(&h), sizeof(h));
-        if (!file || h.magic != MAGIC || h.root == 0) {
-            file.clear();
+        fd = open("database.dat", O_RDWR | O_CREAT, 0644);
+        if (fd < 0) exit(1);
+        Header disk{};
+        ssize_t got = pread(fd, &disk, sizeof(disk), 0);
+        if (got == sizeof(disk) && disk.magic == MAGIC && disk.root != 0) {
+            h = disk;
+            mapStorage(h.pages);
+        } else {
             h = {MAGIC, 1, 2};
+            mapStorage(h.pages);
             Node root{}; root.leaf = 1;
-            writeHeader(); write(1, root);
+            writeHeader();
+            write(1, root);
         }
+    }
+    ~BPlusTree() {
+        if (mapping) {
+            writeHeader();
+            size_t used = bytesFor(h.pages);
+            msync(mapping, used, MS_SYNC);
+            munmap(mapping, bytesFor(capacity));
+            ftruncate(fd, used);
+        }
+        if (fd >= 0) close(fd);
     }
     void insert(const string &s, int v) {
         Key k = makeKey(s, v);
