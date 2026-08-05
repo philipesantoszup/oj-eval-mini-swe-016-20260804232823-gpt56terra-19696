@@ -60,10 +60,10 @@ class BPlusTree {
         return n;
     }
     void write(uint32_t id, const Node &n) {
-        file.clear(); file.seekp(offset(id)); file.write(reinterpret_cast<const char*>(&n), sizeof(n)); file.flush();
+        file.clear(); file.seekp(offset(id)); file.write(reinterpret_cast<const char*>(&n), sizeof(n));
     }
     void writeHeader() {
-        file.clear(); file.seekp(0); file.write(reinterpret_cast<const char*>(&h), sizeof(h)); file.flush();
+        file.clear(); file.seekp(0); file.write(reinterpret_cast<const char*>(&h), sizeof(h));
     }
     uint32_t allocate(const Node &n) {
         uint32_t id = h.pages++;
